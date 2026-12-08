@@ -1,0 +1,104 @@
+name: Sync upstream openGym
+
+on:
+  schedule:
+    - cron: '0 8 * * SAT'
+      timezone: America/Los_Angeles
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'hariharan-ingersal/openGym' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_PROMPT_DISABLED: '1'
+      UPSTREAM: DuarteSantos8/openGym
+      SYNC_BRANCH: sync/upstream-main
+    steps:
+      - name: Update the sync branch and open a PR when needed
+        shell: bash
+        run: |
+          # Fetch ancestry without checking out or running upstream code.
+          git init --bare --quiet "$RUNNER_TEMP/upstream-sync.git"
+          cd "$RUNNER_TEMP/upstream-sync.git"
+          git config credential.helper ''
+          git config --add credential.helper '!gh auth git-credential'
+          git remote add fork "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags fork refs/heads/main:refs/remotes/fork/main
+          git -c credential.helper= fetch --no-tags "https://github.com/$UPSTREAM.git" \
+            refs/heads/main:refs/remotes/upstream/main
+          upstream_tip=$(git rev-parse refs/remotes/upstream/main)
+          if git merge-base --is-ancestor "$upstream_tip" refs/remotes/fork/main; then
+            echo 'Fork main already includes upstream main.'
+            exit 0
+          fi
+
+          # A direct upstream PR or a PR from the old automation also counts as a sync PR.
+          open_prs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" |
+            jq -rs --arg fork "${GITHUB_REPOSITORY,,}" --arg upstream "${UPSTREAM,,}" --arg branch "$SYNC_BRANCH" '
+              .[][] | (.head.repo.full_name // "" | ascii_downcase) as $repo |
+              select(($repo == $fork and .head.ref == $branch) or
+                (.base.ref == "main" and (
+                  ($repo == $fork and (.head.ref | startswith("automation/upstream-sync/"))) or
+                  ($repo == $upstream and .head.ref == "main")
+                ))) | [.head.ref, .base.ref, .html_url] | @tsv')
+          if [[ "$open_prs" == *$'\n'* ]]; then
+            printf 'Multiple open sync PRs. Leaving them unchanged:\n%s\n' "$open_prs"
+            exit 0
+          fi
+          IFS=$'\t' read -r pr_head pr_base pr_url <<< "$open_prs"
+          if [[ -n "$pr_url" && ( "$pr_head" != "$SYNC_BRANCH" || "$pr_base" != main ) ]]; then
+            echo "Existing sync PR uses a different head or base. Leaving it unchanged: $pr_url"
+            exit 0
+          fi
+
+          sync_ref="refs/heads/$SYNC_BRANCH"
+          sync_branch=$(git ls-remote --refs fork "$sync_ref")
+          if [[ -n "$sync_branch" ]]; then
+            git fetch --no-tags fork "$sync_ref:refs/remotes/fork/$SYNC_BRANCH"
+            sync_tip=$(git rev-parse "refs/remotes/fork/$SYNC_BRANCH")
+            if git merge-base --is-ancestor "$upstream_tip" "$sync_tip"; then
+              echo "$SYNC_BRANCH already includes the current upstream tip."
+              if [[ -n "$pr_url" ]]; then
+                echo "No additional upstream commits for $pr_url"
+                exit 0
+              fi
+            elif ! git merge-base --is-ancestor "$sync_tip" "$upstream_tip"; then
+              echo "::notice::$SYNC_BRANCH cannot fast-forward to upstream; its commits have been preserved."
+              if [[ -n "$pr_url" ]]; then
+                echo "Leaving $pr_url untouched. Merge upstream into the branch manually."
+              elif git merge-base --is-ancestor "$sync_tip" refs/remotes/fork/main; then
+                echo "The old sync branch is merged into main. Delete it on GitHub to let the next run recreate it."
+              else
+                echo "Review the branch's unmerged commits before reusing it."
+              fi
+              exit 0
+            else
+              git push fork "$upstream_tip:$sync_ref"
+            fi
+          elif [[ -n "$pr_url" ]]; then
+            echo "::notice::The head branch of $pr_url is missing. Leaving the PR for manual review."
+            exit 0
+          else
+            git push fork "$upstream_tip:$sync_ref"
+          fi
+
+          if [[ -n "$pr_url" ]]; then
+            echo "Fast-forwarded the branch for $pr_url"
+            exit 0
+          fi
+
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pulls" \
+            -f base=main -f head="$SYNC_BRANCH" -f title='Sync upstream openGym' \
+            -f body="Syncs fork main with $UPSTREAM main. Review CI and resolve any conflicts before merging. Use a merge commit to retain upstream ancestry." \
+            --jq .html_url
